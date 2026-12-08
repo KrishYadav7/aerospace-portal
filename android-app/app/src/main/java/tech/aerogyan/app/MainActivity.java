@@ -199,7 +199,9 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         Uri data = intent != null ? intent.getData() : null;
-        if (data != null && isOwnHost(hostOf(data))) {
+        // ⭐ 2026-12-09 SECURITY: https on our host only — another app could send javascript://aerogyan.tech/… and run
+        // script in the signed-in page (the cold-start path, startUrl, always required https)
+        if (data != null && incomingAllowed(data.getScheme(), hostOf(data), appHost)) {
             closePopup();
             web.loadUrl(data.toString());
         }
@@ -281,7 +283,7 @@ public class MainActivity extends Activity {
 
     private String startUrl(Intent intent) {
         Uri data = intent != null ? intent.getData() : null;
-        if (data != null && "https".equalsIgnoreCase(data.getScheme()) && isOwnHost(hostOf(data))) {
+        if (data != null && incomingAllowed(data.getScheme(), hostOf(data), appHost)) {
             return data.toString();
         }
         return BuildConfig.START_URL;
@@ -421,7 +423,7 @@ public class MainActivity extends Activity {
             startActivity(intent);
         } catch (Exception e) {
             String fallback = intent != null ? intent.getStringExtra("browser_fallback_url") : null;
-            if (!TextUtils.isEmpty(fallback)) {
+            if (!TextUtils.isEmpty(fallback) && webScheme(Uri.parse(fallback).getScheme())) { // never javascript:/file: from an intent
                 (fromPopup && popup != null ? popup : web).loadUrl(fallback);
             } else if (scheme.equals("upi")) {
                 toast("No UPI app found on this phone. Please choose another payment method.");
@@ -938,7 +940,22 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------ helpers
 
     private boolean isOwnHost(String host) {
-        if (TextUtils.isEmpty(host) || TextUtils.isEmpty(appHost)) return false;
+        return ownHost(host, appHost);
+    }
+
+    /** a link from outside (a deep link, another app's intent) may open in the WebView only as https on our own
+        host — never javascript:, http:, intent:, file:, content:, data: … (plain Java: unit-tested) */
+    static boolean incomingAllowed(String scheme, String host, String appHost) {
+        return "https".equalsIgnoreCase(scheme) && ownHost(host, appHost);
+    }
+
+    /** http(s) only — for a browser_fallback_url taken from an intent: link */
+    static boolean webScheme(String scheme) {
+        return "https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme);
+    }
+
+    static boolean ownHost(String host, String appHost) {
+        if (host == null || host.isEmpty() || appHost == null || appHost.isEmpty()) return false;
         String bare = appHost.startsWith("www.") ? appHost.substring(4) : appHost;
         return host.equals(appHost) || host.equals(bare) || host.endsWith("." + bare);
     }
