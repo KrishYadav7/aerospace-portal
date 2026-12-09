@@ -1,0 +1,145 @@
+# ============================================================
+#  Google Play: export the EXISTING AeroGyan app signing key, encrypted for Google
+#  ("Use existing app signing key" → "Export and upload a key from Java keystore").
+#
+#  Why here: the release key of tech.aerogyan.app lives only in this repository's secrets
+#  (ANDROID_KEYSTORE_BASE64 …), so the export runs where the key is. The output zip is encrypted
+#  with Google Play's public key — only Google can open it — so it is safe as a run artifact
+#  (kept 1 day). The keystore itself is never printed, uploaded or kept.
+#
+#  Run by hand only: GitHub → Actions → "Play key export (PEPK)" → Run workflow →
+#  paste the whole encryption_public_key.pem from Play Console into the box → Run.
+#  Then download the artifact "aerogyan-pepk" and upload aerogyan-pepk.zip in Play Console.
+#
+#  Checks before export: the keystore's certificate must be the live AeroGyan signer
+#  74a1df87…4480 (sideloaded users keep updating); pepk.jar must be Google's file (sha256 pinned).
+# ============================================================
+name: Play key export (PEPK)
+
+on:
+  workflow_dispatch:
+    inputs:
+      encryption_public_key:
+        description: 'Play Console encryption public key — paste the whole encryption_public_key.pem (header lines and line breaks may be included or not). Empty = use the secret PLAY_ENCRYPTION_PUBLIC_KEY.'
+        required: false
+        type: string
+      pepk_sha256:
+        description: 'sha256 of pepk.jar (change only if Google publishes a new pepk.jar and you checked it)'
+        required: false
+        type: string
+        default: 'aaccc0774b240aa5304bdad2a49865e92f229ca73209ecb6eaafe75dc858e24e'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pepk-export
+  cancel-in-progress: false
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SIGNER: 74a1df87c347394e78ca4b67c6730f07d683cfd3f9198d3e0e0a45a178ac4480
+    steps:
+      - name: Check the signing secrets
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KSP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KA: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -z "$KS" ] || [ -z "$KSP" ] || [ -z "$KA" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS secrets are missing in this repository."
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Tools (expect types the passwords into pepk's own prompts — never on the command line)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq expect >/dev/null
+
+      - name: Encryption public key (from the input, or the secret)
+        env:
+          IN_KEY: ${{ inputs.encryption_public_key }}
+          SECRET_KEY: ${{ secrets.PLAY_ENCRYPTION_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          RAW="${IN_KEY:-$SECRET_KEY}"
+          [ -n "$RAW" ] || { echo "::error::Paste the Play Console encryption public key into the box (or add the secret PLAY_ENCRYPTION_PUBLIC_KEY)."; exit 1; }
+          # pasting may lose the line breaks: keep only the base64 body and rebuild the PEM
+          BODY=$(printf '%s' "$RAW" | sed -e 's/-----BEGIN PUBLIC KEY-----//g' -e 's/-----END PUBLIC KEY-----//g' | tr -d ' \t\r\n')
+          printf '%s' "$BODY" | grep -Eq '^[A-Za-z0-9+/]+=*$' || { echo "::error::That is not a PEM public key."; exit 1; }
+          { echo '-----BEGIN PUBLIC KEY-----'; printf '%s' "$BODY" | fold -w 64; echo; echo '-----END PUBLIC KEY-----'; } > "$RUNNER_TEMP/encryption_public_key.pem"
+          openssl pkey -pubin -in "$RUNNER_TEMP/encryption_public_key.pem" -noout -text | head -1
+          openssl pkey -pubin -in "$RUNNER_TEMP/encryption_public_key.pem" -noout -text | head -1 | grep -q 'Public-Key' || { echo "::error::openssl cannot read that public key."; exit 1; }
+
+      - name: pepk.jar from Google (sha256 pinned)
+        env:
+          WANT: ${{ inputs.pepk_sha256 }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/pepk.jar" https://www.gstatic.com/play-apps-publisher-rapid/signing-tool/prod/pepk.jar
+          HAVE=$(sha256sum "$RUNNER_TEMP/pepk.jar" | cut -c1-64)
+          echo "pepk.jar sha256 $HAVE"
+          [ "$HAVE" = "$WANT" ] || { echo "::error::pepk.jar is not the pinned file (want $WANT). If Google updated it, check the new jar and run again with its sha256."; exit 1; }
+
+      - name: Keystore (temporary) and its certificate check
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KA: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$KS" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          CERT=$(keytool -exportcert -rfc -keystore "$RUNNER_TEMP/release.jks" -storepass:env KEYSTORE_PASSWORD -alias "$KA" 2>/dev/null \
+            | openssl x509 -noout -fingerprint -sha256 | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f')
+          echo "keystore certificate sha256: $CERT"
+          [ "$CERT" = "$SIGNER" ] || { echo "::error::This keystore's certificate is not the live AeroGyan signer ($SIGNER). Stop: exporting another key would break updates for sideloaded users."; exit 1; }
+
+      - name: Export with pepk (encrypted for Google Play)
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KA: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          [ -n "${KEY_PASSWORD:-}" ] || export KEY_PASSWORD="$KEYSTORE_PASSWORD"
+          mkdir -p out
+          cat > "$RUNNER_TEMP/pepk-run.exp" <<'EXP'
+          if {[llength $argv] != 5} { puts "usage: pepk-run.exp pepk.jar keystore alias output.zip key.pem"; exit 2 }
+          lassign $argv jar ks alias out pem
+          set timeout 120
+          log_user 0
+          spawn -noecho java -jar $jar --keystore=$ks --alias=$alias --output=$out --include-cert --rsa-aes-encryption --encryption-key-path=$pem
+          expect {
+            -re {(?i)password for store[^\n]*:} { send -- "$env(KEYSTORE_PASSWORD)\r"; exp_continue }
+            -re {(?i)password for key[^\n]*:}   { send -- "$env(KEY_PASSWORD)\r"; exp_continue }
+            -re {(?i)(exception|error)[^\n]*}   { puts "pepk: $expect_out(0,string)"; exp_continue }
+            timeout { puts "pepk: no answer in 120 s"; exit 1 }
+            eof
+          }
+          set r [wait]
+          exit [lindex $r 3]
+          EXP
+          expect -f "$RUNNER_TEMP/pepk-run.exp" "$RUNNER_TEMP/pepk.jar" "$RUNNER_TEMP/release.jks" "$KA" out/aerogyan-pepk.zip "$RUNNER_TEMP/encryption_public_key.pem"
+          unzip -l out/aerogyan-pepk.zip
+          unzip -l out/aerogyan-pepk.zip | grep -q encryptedPrivateKey || { echo "::error::the zip has no encryptedPrivateKey"; exit 1; }
+          unzip -p out/aerogyan-pepk.zip certificate.pem | openssl x509 -noout -fingerprint -sha256 | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f' | grep -qx "$SIGNER" \
+            || { echo "::error::the certificate in the zip is not $SIGNER"; exit 1; }
+          echo "OK: out/aerogyan-pepk.zip — upload it in Play Console (app signing key SHA-256 74:A1:DF:87:…:44:80)."
+
+      - name: Remove the keystore from the runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/pepk-run.exp"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aerogyan-pepk
+          path: out/aerogyan-pepk.zip
+          retention-days: 1
+          if-no-files-found: error
