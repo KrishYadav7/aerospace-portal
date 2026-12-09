@@ -38,6 +38,8 @@ import android.window.OnBackInvokedDispatcher;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
+import android.webkit.ServiceWorkerClient;
+import android.webkit.ServiceWorkerController;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -147,6 +149,14 @@ public class MainActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.WHITE);
 
+        if (IS_PLAY_BUILD) {      // Play: a service worker's own fetches can't reach the payment gateway either
+            ServiceWorkerController.getInstance().setServiceWorkerClient(new ServiceWorkerClient() {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebResourceRequest request) {
+                    return isPaymentHost(hostOf(request.getUrl())) ? forbidden() : null;
+                }
+            });
+        }
         web = createWebView(false);
         root.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -207,6 +217,10 @@ public class MainActivity extends Activity {
         // ⭐ 2026-12-09 SECURITY: https on our host only — another app could send javascript://aerogyan.tech/… and run
         // script in the signed-in page (the cold-start path, startUrl, always required https)
         if (data != null && incomingAllowed(data.getScheme(), hostOf(data), appHost)) {
+            if (IS_PLAY_BUILD && isPlayBlocked(data)) {      // Play: no /software, /download…, /dl/…, installers
+                toast(PLAY_NOT_HERE);
+                return;
+            }
             closePopup();
             web.loadUrl(withPlaySrc(data.toString()));
         }
@@ -289,6 +303,7 @@ public class MainActivity extends Activity {
     private String startUrl(Intent intent) {
         Uri data = intent != null ? intent.getData() : null;
         if (data != null && incomingAllowed(data.getScheme(), hostOf(data), appHost)) {
+            if (IS_PLAY_BUILD && isPlayBlocked(data)) return homeUrl;   // Play: a download page opens the home page
             return withPlaySrc(data.toString());
         }
         return homeUrl;
@@ -364,10 +379,7 @@ public class MainActivity extends Activity {
         /* Play build: the payment gateway's script, frames and API never load (no checkout possible) */
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-            if (IS_PLAY_BUILD && isPaymentHost(hostOf(request.getUrl()))) {
-                return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", null,
-                        new ByteArrayInputStream(new byte[0]));
-            }
+            if (IS_PLAY_BUILD && isPaymentHost(hostOf(request.getUrl()))) return forbidden();
             return super.shouldInterceptRequest(view, request);
         }
 
@@ -402,7 +414,9 @@ public class MainActivity extends Activity {
         if (scheme.equals("file") && "/android_asset/offline.html".equals(uri.getPath())) return false;
 
         if (scheme.equals("aerogyan") && "retry".equals(uri.getHost())) {      // from the offline page
-            web.loadUrl(lastFailedUrl != null ? lastFailedUrl : homeUrl);
+            String again = lastFailedUrl != null ? lastFailedUrl : homeUrl;
+            if (IS_PLAY_BUILD && isPlayBlocked(Uri.parse(again))) again = homeUrl;
+            web.loadUrl(again);
             return true;
         }
 
@@ -445,9 +459,19 @@ public class MainActivity extends Activity {
             } else {
                 intent = new Intent(Intent.ACTION_VIEW, uri);
             }
-            if (IS_PLAY_BUILD && intent.getData() != null && "upi".equalsIgnoreCase(intent.getData().getScheme())) {
-                toast(PLAY_NOT_HERE);                // Play build: no payments (intent://pay?…#Intent;scheme=upi)
-                return true;
+            if (IS_PLAY_BUILD && intent.getData() != null) {
+                Uri d = intent.getData();
+                String ds = d.getScheme() == null ? "" : d.getScheme().toLowerCase(Locale.ROOT);
+                if (isPayScheme(ds) || isPlayBlocked(d)) {   // no payments (…;scheme=upi / tez / phonepe …), no downloads
+                    toast(PLAY_NOT_HERE);
+                    return true;
+                }
+                if (ds.equals("http") || ds.equals("https")) {
+                    /* intent://…#Intent;scheme=https;package=com.android.chrome — never hand a web page to another
+                       app (it could be a checkout); treat it as a link inside the app, with the same checks */
+                    if (!handleNavigation(d, fromPopup)) (fromPopup && popup != null ? popup : web).loadUrl(d.toString());
+                    return true;
+                }
             }
             startActivity(intent);
         } catch (Exception e) {
@@ -1031,8 +1055,8 @@ public class MainActivity extends Activity {
 
     /** the payment gateway (checkout script, frames, short links) (plain Java: unit-tested) */
     static boolean isPaymentHost(String host) {
-        if (host == null || host.isEmpty()) return false;
-        String h = host.toLowerCase(Locale.ROOT);
+        String h = trimDots(host);
+        if (h.isEmpty()) return false;
         return h.equals("razorpay.com") || h.endsWith(".razorpay.com") || h.equals("rzp.io") || h.endsWith(".rzp.io")
                 || h.equals("razorpay.me") || h.endsWith(".razorpay.me");
     }
@@ -1049,13 +1073,35 @@ public class MainActivity extends Activity {
         /dl/…) on any of our hosts, and an installer file on any host (plain Java: unit-tested) */
     static boolean playBlocked(String scheme, String host, String path, String appHost) {
         String s = scheme == null ? "" : scheme.toLowerCase(Locale.ROOT);
-        if (s.equals("upi")) return true;
-        if (!s.equals("http") && !s.equals("https")) return false;
-        if (isPaymentHost(host)) return true;
+        if (isPayScheme(s)) return true;
+        /* intent://host/path#Intent;… — its host and path are checked here too; the scheme and data inside
+           the intent are checked again after Intent.parseUri (handleNavigation) */
+        if (!s.equals("http") && !s.equals("https") && !s.equals("intent")) return false;
+        String h = trimDots(host);
+        if (isPaymentHost(h)) return true;
         String p = path == null || path.isEmpty() ? "/" : path.toLowerCase(Locale.ROOT);
         if (isAppPackage(p, null)) return true;
-        if (!ownHost(host == null ? null : host.toLowerCase(Locale.ROOT), appHost)) return false;
+        if (!ownHost(h, appHost)) return false;
         return p.matches("^/(software|download[^/]*|dl)(/.*)?$");
+    }
+
+    /** UPI and payment-app link schemes: upi:, tez:, gpay:, phonepe:, paytmmp:, credpay:, bhim: … (plain Java: unit-tested) */
+    static boolean isPayScheme(String scheme) {
+        String s = scheme == null ? "" : scheme.toLowerCase(Locale.ROOT);
+        return s.contains("upi") || s.contains("pay") || s.matches("tez|phonepe|bhim|mobikwik|freecharge");
+    }
+
+    /** "checkout.razorpay.com." → "checkout.razorpay.com" (a trailing dot is the same host to DNS) (plain Java: unit-tested) */
+    static String trimDots(String host) {
+        String h = host == null ? "" : host.toLowerCase(Locale.ROOT);
+        int n = h.length();
+        while (n > 0 && h.charAt(n - 1) == '.') n--;
+        return h.substring(0, n);
+    }
+
+    /** an empty 403 — what the Play build answers for the payment gateway */
+    private static WebResourceResponse forbidden() {
+        return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", null, new ByteArrayInputStream(new byte[0]));
     }
 
     private boolean isPlayBlocked(Uri uri) {
@@ -1064,6 +1110,7 @@ public class MainActivity extends Activity {
 
     private static String hostOf(Uri uri) {
         String h = uri != null ? uri.getHost() : null;
+        if (IS_PLAY_BUILD) return trimDots(h);                // Play: "razorpay.com." is razorpay.com
         return h == null ? "" : h.toLowerCase(Locale.ROOT);
     }
 
