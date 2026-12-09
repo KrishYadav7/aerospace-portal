@@ -43,6 +43,7 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -56,6 +57,7 @@ import androidx.core.content.FileProvider;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -119,6 +121,8 @@ public class MainActivity extends Activity {
     private File cameraFile;
 
     private String appHost;
+    /** the page this screen opens: START_URL (in the Play build with src=play) */
+    private String homeUrl;
     private String lastFailedUrl;
     /** host of the page now shown in the main view — the download bridge only serves our own site */
     private volatile String mainHost = "";
@@ -137,6 +141,7 @@ public class MainActivity extends Activity {
         getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
 
         appHost = hostOf(Uri.parse(BuildConfig.APP_URL));
+        homeUrl = withPlaySrc(BuildConfig.START_URL);      // direct (website) APK: START_URL unchanged
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
 
         root = new FrameLayout(this);
@@ -203,7 +208,7 @@ public class MainActivity extends Activity {
         // script in the signed-in page (the cold-start path, startUrl, always required https)
         if (data != null && incomingAllowed(data.getScheme(), hostOf(data), appHost)) {
             closePopup();
-            web.loadUrl(data.toString());
+            web.loadUrl(withPlaySrc(data.toString()));
         }
     }
 
@@ -284,9 +289,9 @@ public class MainActivity extends Activity {
     private String startUrl(Intent intent) {
         Uri data = intent != null ? intent.getData() : null;
         if (data != null && incomingAllowed(data.getScheme(), hostOf(data), appHost)) {
-            return data.toString();
+            return withPlaySrc(data.toString());
         }
-        return BuildConfig.START_URL;
+        return homeUrl;
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -325,6 +330,10 @@ public class MainActivity extends Activity {
             Uri u = Uri.parse(url);
             String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
             String name = URLUtil.guessFileName(url, contentDisposition, mimeType);
+            if (IS_PLAY_BUILD && isAppPackage(name, mimeType)) {      // Play: no app installs from outside Play
+                toast(PLAY_NOT_HERE);
+                return;
+            }
             boolean ours = !isPopup && isOwnHost(mainHost);
             if (ours && (scheme.equals("blob") || scheme.equals("data")
                     || ((scheme.equals("https")) && isOwnHost(hostOf(u))))) {
@@ -350,6 +359,16 @@ public class MainActivity extends Activity {
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             return handleNavigation(request.getUrl(), isPopup);
+        }
+
+        /* Play build: the payment gateway's script, frames and API never load (no checkout possible) */
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            if (IS_PLAY_BUILD && isPaymentHost(hostOf(request.getUrl()))) {
+                return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", null,
+                        new ByteArrayInputStream(new byte[0]));
+            }
+            return super.shouldInterceptRequest(view, request);
         }
 
         @Override
@@ -383,7 +402,13 @@ public class MainActivity extends Activity {
         if (scheme.equals("file") && "/android_asset/offline.html".equals(uri.getPath())) return false;
 
         if (scheme.equals("aerogyan") && "retry".equals(uri.getHost())) {      // from the offline page
-            web.loadUrl(lastFailedUrl != null ? lastFailedUrl : BuildConfig.START_URL);
+            web.loadUrl(lastFailedUrl != null ? lastFailedUrl : homeUrl);
+            return true;
+        }
+
+        if (IS_PLAY_BUILD && isPlayBlocked(uri)) {          // Play policy: no buying, no APKs from outside Play
+            toast(PLAY_NOT_HERE);
+            if (fromPopup) closePopup();
             return true;
         }
 
@@ -420,10 +445,18 @@ public class MainActivity extends Activity {
             } else {
                 intent = new Intent(Intent.ACTION_VIEW, uri);
             }
+            if (IS_PLAY_BUILD && intent.getData() != null && "upi".equalsIgnoreCase(intent.getData().getScheme())) {
+                toast(PLAY_NOT_HERE);                // Play build: no payments (intent://pay?…#Intent;scheme=upi)
+                return true;
+            }
             startActivity(intent);
         } catch (Exception e) {
             String fallback = intent != null ? intent.getStringExtra("browser_fallback_url") : null;
             if (!TextUtils.isEmpty(fallback) && webScheme(Uri.parse(fallback).getScheme())) { // never javascript:/file: from an intent
+                if (IS_PLAY_BUILD && isPlayBlocked(Uri.parse(fallback))) {   // loadUrl skips handleNavigation
+                    toast(PLAY_NOT_HERE);
+                    return true;
+                }
                 (fromPopup && popup != null ? popup : web).loadUrl(fallback);
             } else if (scheme.equals("upi")) {
                 toast("No UPI app found on this phone. Please choose another payment method.");
@@ -774,6 +807,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public synchronized String begin(String name, String mime) {
             if (!allowed()) return "denied";
+            if (IS_PLAY_BUILD && isAppPackage(name, mime)) return "denied";   // Play: no APKs saved from the site
             closeQuietly();
             try {
                 outName = cleanName(name);
@@ -958,6 +992,74 @@ public class MainActivity extends Activity {
         if (host == null || host.isEmpty() || appHost == null || appHost.isEmpty()) return false;
         String bare = appHost.startsWith("www.") ? appHost.substring(4) : appHost;
         return host.equals(appHost) || host.equals(bare) || host.endsWith("." + bare);
+    }
+
+    // ------------------------------------------------------------------ Google Play build rules
+    /* Google Play: digital goods must use Play Billing, and an app may not offer installs from outside
+       Play. The Play build is consumption-only: courses bought elsewhere open, nothing can be bought or
+       downloaded as an app here. The website hides these too ("Store/Play" in the user agent); this is the
+       second lock, so a page that forgets cannot open a checkout or an APK. Every rule below is used only
+       when IS_PLAY_BUILD — the direct (website) APK never calls them. The static ones are plain Java
+       (no Android classes) so android-app/ci/play-rules-test.mjs runs them with a bare JDK. */
+    static final String PLAY_NOT_HERE = "This isn't available in this app.";
+
+    /** Play build: every URL on our host that comes in from outside (the launcher, a deep link / App Link,
+        a notification) opens with src=play, so the site knows it is inside the Play app even before it
+        reads the user agent. Any other src is replaced; other query parts and the #fragment stay.
+        The website APK (direct) and other hosts are unchanged. */
+    String withPlaySrc(String url) {
+        if (!IS_PLAY_BUILD || url == null) return url;
+        Uri u = Uri.parse(url);
+        if (!u.isHierarchical() || !isOwnHost(hostOf(u))) return url;
+        return u.buildUpon().encodedQuery(playQuery(u.getEncodedQuery())).build().toString();
+    }
+
+    /** the encoded query with any src dropped and src=play added last (plain Java: unit-tested) */
+    static String playQuery(String encodedQuery) {
+        StringBuilder q = new StringBuilder();
+        if (encodedQuery != null) {
+            for (String part : encodedQuery.split("&")) {
+                if (part.isEmpty() || part.equals("src") || part.startsWith("src=")) continue;
+                if (q.length() > 0) q.append('&');
+                q.append(part);
+            }
+        }
+        if (q.length() > 0) q.append('&');
+        q.append("src=play");
+        return q.toString();
+    }
+
+    /** the payment gateway (checkout script, frames, short links) (plain Java: unit-tested) */
+    static boolean isPaymentHost(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String h = host.toLowerCase(Locale.ROOT);
+        return h.equals("razorpay.com") || h.endsWith(".razorpay.com") || h.equals("rzp.io") || h.endsWith(".rzp.io")
+                || h.equals("razorpay.me") || h.endsWith(".razorpay.me");
+    }
+
+    /** an app installer by name or type (.apk, .aab, .xapk, Windows / Mac / Linux installers) (plain Java: unit-tested) */
+    static boolean isAppPackage(String name, String mime) {
+        String m = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
+        if (m.contains("android.package-archive")) return true;
+        String n = name == null ? "" : name.toLowerCase(Locale.ROOT).trim();
+        return n.matches(".*\\.(apk|apks|aab|xapk|exe|msi|msix|dmg|pkg|appimage|deb)$");
+    }
+
+    /** Play build: a link it must not open — UPI, the payment gateway, our download pages (/software, /download…,
+        /dl/…) on any of our hosts, and an installer file on any host (plain Java: unit-tested) */
+    static boolean playBlocked(String scheme, String host, String path, String appHost) {
+        String s = scheme == null ? "" : scheme.toLowerCase(Locale.ROOT);
+        if (s.equals("upi")) return true;
+        if (!s.equals("http") && !s.equals("https")) return false;
+        if (isPaymentHost(host)) return true;
+        String p = path == null || path.isEmpty() ? "/" : path.toLowerCase(Locale.ROOT);
+        if (isAppPackage(p, null)) return true;
+        if (!ownHost(host == null ? null : host.toLowerCase(Locale.ROOT), appHost)) return false;
+        return p.matches("^/(software|download[^/]*|dl)(/.*)?$");
+    }
+
+    private boolean isPlayBlocked(Uri uri) {
+        return playBlocked(uri.getScheme(), hostOf(uri), uri.getPath(), appHost);
     }
 
     private static String hostOf(Uri uri) {
