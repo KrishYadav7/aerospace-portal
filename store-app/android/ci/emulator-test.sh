@@ -18,8 +18,31 @@ fail() { echo "FAIL  $*" | tee -a "$R"; FAILS=$((FAILS+1)); }
 info() { echo "....  $*" | tee -a "$R"; }
 shot() { adb exec-out screencap -p > "$OUT/$1.png" 2>/dev/null || true; }
 
-# the fake catalogue (the emulator reaches the runner as 10.0.2.2)
-python3 -m http.server 8765 --bind 0.0.0.0 --directory store-app/android/ci/emulator > "$OUT/http.log" 2>&1 &
+# the fake catalogue (the emulator reaches the runner as 10.0.2.2). Its AeroGyan and Jivan Medico files are the
+# REAL live ones, which get new releases: take their current version, size and SHA-256 from the live catalogue
+# (Medico keeps its WRONG SHA-256 — that is the tamper check), or the store refuses the size before the hash check.
+CAT="$OUT/catalogue"; rm -rf "$CAT"; cp -R store-app/android/ci/emulator "$CAT"
+curl -sf --max-time 30 'https://aerogyan.tech/api/store?for=android' -o "$OUT/live-store.json" || true
+python3 - "$CAT/api/store" "$OUT/live-store.json" <<'PY' | tee -a "$R"
+import json, sys
+fix_path, live_path = sys.argv[1], sys.argv[2]
+fix = json.load(open(fix_path))
+try:
+    live = {a["id"]: a for a in json.load(open(live_path))["apps"]}
+except Exception as e:
+    print(f"....  live catalogue not read ({e.__class__.__name__}): the saved sizes are used"); sys.exit(0)
+for a in fix["apps"]:
+    if a["id"] not in ("aerogyan", "medico"): continue
+    la = (live.get(a["id"]) or {}).get("platforms", {}).get("android") or {}
+    fa = a["platforms"]["android"]
+    if not la.get("size") or la.get("url") != fa.get("url"):
+        print(f"....  {a['id']}: live entry missing or moved, saved one kept"); continue
+    for k in ("version", "versionCode", "size", "sha256", "fileName", "updatedAt"):
+        if k in la and not (a["id"] == "medico" and k == "sha256"): fa[k] = la[k]
+    print(f"....  {a['id']}: live file {fa['version']} · {fa['size']} bytes")
+json.dump(fix, open(fix_path, "w"), ensure_ascii=False, indent=1)
+PY
+python3 -m http.server 8765 --bind 0.0.0.0 --directory "$CAT" > "$OUT/http.log" 2>&1 &
 sleep 2
 curl -sf http://127.0.0.1:8765/api/store > /dev/null && pass "test catalogue served" || fail "test catalogue not served"
 
