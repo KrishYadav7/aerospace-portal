@@ -15,10 +15,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -61,6 +65,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -109,6 +114,27 @@ private sealed class Screen {
 
 private enum class Tab { FOR_YOU, ALL, UPDATES }
 
+/**
+ * ⭐ 1.0.3 — what the main list must keep while another screen is open: each tab's (and the search's) scroll position,
+ * and the search itself. They lived inside MainScreen, which leaves the composition when an app's page opens — so
+ * coming back put the list at its top again.
+ */
+private class MainUi(
+    val forYou: LazyListState,
+    val all: LazyListState,
+    val updates: LazyListState,
+    val search: LazyListState,
+    val searching: MutableState<Boolean>,
+    val query: MutableState<String>,
+) {
+    fun listFor(tab: Tab): LazyListState = when {
+        searching.value -> search
+        tab == Tab.FOR_YOU -> forYou
+        tab == Tab.ALL -> all
+        else -> updates
+    }
+}
+
 @Composable
 private fun hindi(): Boolean = LocalConfiguration.current.locales[0]?.language == "hi"
 
@@ -127,6 +153,9 @@ fun StoreRoot(
     }
     var screen by remember { mutableStateOf<Screen>(Screen.Main) }
     var tab by rememberSaveable { mutableStateOf(Tab.FOR_YOU) }
+    val searching = rememberSaveable { mutableStateOf(false) }
+    val query = rememberSaveable { mutableStateOf("") }
+    val ui = MainUi(rememberLazyListState(), rememberLazyListState(), rememberLazyListState(), rememberLazyListState(), searching, query)
     LaunchedEffect(openTab) {
         if (openTab == "updates") {
             tab = Tab.UPDATES
@@ -139,7 +168,7 @@ fun StoreRoot(
         AllowInstallsDialog(appName = p.title(hindi()), onOpen = openUnknownSources, onDismiss = { vm.dismissPending() })
     }
     when (val s = screen) {
-        is Screen.Main -> MainScreen(vm, tab, onTab = { tab = it }, onOpenApp = { screen = Screen.Detail(it.id) }, onSettings = { screen = Screen.Settings })
+        is Screen.Main -> MainScreen(vm, tab, ui, onTab = { tab = it }, onOpenApp = { screen = Screen.Detail(it.id) }, onSettings = { screen = Screen.Settings })
         is Screen.Detail -> {
             BackHandler { screen = Screen.Main }
             DetailScreen(vm, s.id, onBack = { screen = Screen.Main }, onOpenApp = { screen = Screen.Detail(it) })
@@ -155,19 +184,19 @@ fun StoreRoot(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainScreen(vm: StoreViewModel, tab: Tab, onTab: (Tab) -> Unit, onOpenApp: (StoreApp) -> Unit, onSettings: () -> Unit) {
+private fun MainScreen(vm: StoreViewModel, tab: Tab, ui: MainUi, onTab: (Tab) -> Unit, onOpenApp: (StoreApp) -> Unit, onSettings: () -> Unit) {
     val catalog by vm.catalog.collectAsState()
     val installed by vm.installed.collectAsState()
     val tasks by vm.tasks.collectAsState()
     val loading by vm.loading.collectAsState()
     val offline by vm.offline.collectAsState()
     val role by vm.role.collectAsState()
-    var searching by rememberSaveable { mutableStateOf(false) }
-    var query by rememberSaveable { mutableStateOf("") }
+    var searching by ui.searching
+    var query by ui.query
     val hi = hindi()
     val apps = catalog?.apps.orEmpty()
     val updates = States.updates(apps, installed, vm.deviceSdk)
-    BackHandler(enabled = searching) { searching = false; query = "" }
+    BackHandler(enabled = searching) { searching = false; query = ""; ui.search.requestScrollToItem(0) }
 
     Scaffold(
         topBar = {
@@ -176,7 +205,7 @@ private fun MainScreen(vm: StoreViewModel, tab: Tab, onTab: (Tab) -> Unit, onOpe
                     if (searching) {
                         OutlinedTextField(
                             value = query,
-                            onValueChange = { query = it },
+                            onValueChange = { query = it; ui.search.requestScrollToItem(0) }, // a new search starts at its first result
                             singleLine = true,
                             placeholder = { Text(stringResource(R.string.search_hint)) },
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -188,7 +217,7 @@ private fun MainScreen(vm: StoreViewModel, tab: Tab, onTab: (Tab) -> Unit, onOpe
                 },
                 actions = {
                     if (searching) {
-                        IconButton(onClick = { searching = false; query = "" }) {
+                        IconButton(onClick = { searching = false; query = ""; ui.search.requestScrollToItem(0) }) {
                             Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.cd_close_search))
                         }
                     } else {
@@ -246,7 +275,7 @@ private fun MainScreen(vm: StoreViewModel, tab: Tab, onTab: (Tab) -> Unit, onOpe
                         }
                         val gOffice = stringResource(R.string.group_office)
                         val gApps = stringResource(R.string.group_apps)
-                        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+                        LazyColumn(Modifier.fillMaxSize(), state = ui.listFor(tab), contentPadding = PaddingValues(bottom = 24.dp)) {
                             if (tab == Tab.UPDATES && !searching) {
                                 item {
                                     if (updates.isEmpty()) {
@@ -267,9 +296,9 @@ private fun MainScreen(vm: StoreViewModel, tab: Tab, onTab: (Tab) -> Unit, onOpe
                                 val group = if (tab == Tab.ALL && !searching) (if (a.kind == "office") gOffice else gApps) else ""
                                 if (group.isNotEmpty() && group != lastGroup) {
                                     lastGroup = group
-                                    item(key = "h-$group") { SectionHeader(group) }
+                                    item(key = "h-$group", contentType = "header") { SectionHeader(group) }
                                 }
-                                item(key = a.id) {
+                                item(key = a.id, contentType = "app") {
                                     AppRow(vm, a, installed, tasks[a.id], hi, onClick = { onOpenApp(a) })
                                 }
                             }
@@ -339,7 +368,11 @@ private fun AppRow(vm: StoreViewModel, a: StoreApp, installed: Map<String, Insta
             StatusLine(a, state, task, inst)
         }
         Spacer(Modifier.width(8.dp))
-        ActionButton(vm, a, state, task)
+        // ⭐ 1.0.3 — the same room for "Install" and for the spinner + ✕ of a running download: the text beside it no
+        // longer re-wraps (and the row no longer changes height) when a download starts or ends
+        Box(Modifier.widthIn(min = 104.dp).heightIn(min = 48.dp), contentAlignment = Alignment.CenterEnd) {
+            ActionButton(vm, a, state, task)
+        }
     }
 }
 
@@ -365,10 +398,14 @@ private fun StatusLine(a: StoreApp, state: AppState, task: Task?, inst: Installe
         }
     }
     Text(text, style = MaterialTheme.typography.labelMedium, color = color, maxLines = 2, overflow = TextOverflow.Ellipsis)
-    if (task is Task.Downloading) {
-        LinearProgressIndicator(progress = { task.fraction }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
-    } else if (task is Task.Verifying || task is Task.Installing || (task is Task.Queued && !task.waitingForWifi)) {
-        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+    // ⭐ 1.0.3 — the bar's room is always kept: a row that grew when a download started and shrank when it ended (or
+    // the network dropped and came back) moved every row below it — the list shook while updates ran
+    Box(Modifier.fillMaxWidth().padding(top = 4.dp).height(4.dp)) {
+        if (task is Task.Downloading) {
+            LinearProgressIndicator(progress = { task.fraction }, modifier = Modifier.fillMaxWidth())
+        } else if (task is Task.Verifying || task is Task.Installing || (task is Task.Queued && !task.waitingForWifi)) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
     }
 }
 
